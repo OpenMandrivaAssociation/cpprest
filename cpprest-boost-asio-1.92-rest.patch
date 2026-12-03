@@ -1,0 +1,273 @@
+diff -ruN a/Release/include/cpprest/details/cpprest_compat.h b/Release/include/cpprest/details/cpprest_compat.h
+--- a/Release/include/cpprest/details/cpprest_compat.h	2026-12-03 09:24:17.161266655 +0100
++++ b/Release/include/cpprest/details/cpprest_compat.h	2026-12-03 09:24:17.210538210 +0100
+@@ -28,9 +28,17 @@
+ 
+ #else // ^^^ _WIN32 ^^^ // vvv !_WIN32 vvv
+ 
+-#define __declspec(x) __attribute__((x))
+-#define dllimport
+-#define novtable /* no novtable equivalent */
++/* Do not define dllimport as a macro. zlib evaluates
++   __has_declspec_attribute(dllimport), and an empty dllimport macro
++   removes the argument. */
++#define CPPREST_ATTR_dllimport
++#define CPPREST_ATTR_dllexport
++#define CPPREST_ATTR_novtable
++#define CPPREST_ATTR_selectany
++#define CPPREST_ATTR_noreturn noreturn
++#define CPPREST_ATTR_noinline noinline
++#define CPPREST_ATTR_deprecated(...) deprecated(__VA_ARGS__)
++#define __declspec(x) __attribute__((CPPREST_ATTR_##x))
+ #define __assume(x)                                                                                                    \
+     do                                                                                                                 \
+     {                                                                                                                  \
+diff -ruN a/Release/src/http/client/http_client_asio.cpp b/Release/src/http/client/http_client_asio.cpp
+--- a/Release/src/http/client/http_client_asio.cpp	2026-12-03 09:24:17.169710663 +0100
++++ b/Release/src/http/client/http_client_asio.cpp	2026-12-03 09:24:17.211006737 +0100
+@@ -429,7 +429,7 @@
+         auto& self = *pool;
+         std::weak_ptr<asio_connection_pool> weak_pool = pool;
+ 
+-        self.m_pool_epoch_timer.expires_from_now(boost::posix_time::seconds(30));
++        self.m_pool_epoch_timer.expires_after(std::chrono::seconds(30));
+         self.m_pool_epoch_timer.async_wait([weak_pool](const boost::system::error_code& ec) {
+             if (ec)
+             {
+@@ -467,7 +467,7 @@
+     std::mutex m_lock;
+     std::map<std::string, connection_pool_stack<asio_connection>> m_connections;
+     bool m_is_timer_running;
+-    boost::asio::deadline_timer m_pool_epoch_timer;
++    boost::asio::steady_timer m_pool_epoch_timer;
+ };
+ 
+ class asio_client final : public _http_client_communicator
+@@ -581,36 +581,39 @@
+ 
+             m_context->m_timer.start();
+ 
+-            tcp::resolver::query query(utility::conversions::to_utf8string(proxy_host), to_string(proxy_port));
+-
+             auto client = std::static_pointer_cast<asio_client>(m_context->m_http_client);
+-            m_context->m_resolver.async_resolve(query,
++            m_context->m_resolver.async_resolve(utility::conversions::to_utf8string(proxy_host),
++                                                to_string(proxy_port),
+                                                 boost::bind(&ssl_proxy_tunnel::handle_resolve,
+                                                             shared_from_this(),
+                                                             boost::asio::placeholders::error,
+-                                                            boost::asio::placeholders::iterator));
++                                                            boost::asio::placeholders::results));
+         }
+ 
+     private:
+-        void handle_resolve(const boost::system::error_code& ec, tcp::resolver::iterator endpoints)
++        void handle_resolve(const boost::system::error_code& ec, tcp::resolver::results_type results)
+         {
+-            if (ec)
++            if (ec || results.empty())
+             {
+                 m_context->report_error("Error resolving proxy address", ec, httpclient_errorcode_context::connect);
+             }
+             else
+             {
+                 m_context->m_timer.reset();
+-                auto endpoint = *endpoints;
++                auto iterator = results.begin();
++                auto endpoint = *iterator;
+                 m_context->m_connection->async_connect(endpoint,
+                                                        boost::bind(&ssl_proxy_tunnel::handle_tcp_connect,
+                                                                    shared_from_this(),
+                                                                    boost::asio::placeholders::error,
+-                                                                   ++endpoints));
++                                                                   ++iterator,
++                                                                   results.end()));
+             }
+         }
+ 
+-        void handle_tcp_connect(const boost::system::error_code& ec, tcp::resolver::iterator endpoints)
++        void handle_tcp_connect(const boost::system::error_code& ec,
++                                tcp::resolver::results_type::iterator endpoints,
++                                tcp::resolver::results_type::iterator endpoints_end)
+         {
+             if (!ec)
+             {
+@@ -621,7 +624,7 @@
+                                                                  shared_from_this(),
+                                                                  boost::asio::placeholders::error));
+             }
+-            else if (endpoints == tcp::resolver::iterator())
++            else if (endpoints == endpoints_end)
+             {
+                 m_context->report_error(
+                     "Failed to connect to any resolved proxy endpoint", ec, httpclient_errorcode_context::connect);
+@@ -646,7 +649,8 @@
+                                                        boost::bind(&ssl_proxy_tunnel::handle_tcp_connect,
+                                                                    shared_from_this(),
+                                                                    boost::asio::placeholders::error,
+-                                                                   ++endpoints));
++                                                                   ++endpoints,
++                                                                   endpoints_end));
+             }
+         }
+ 
+@@ -885,12 +889,12 @@
+                 auto tcp_host = proxy_type == http_proxy_type::http ? proxy_host : host;
+                 auto tcp_port = proxy_type == http_proxy_type::http ? proxy_port : port;
+ 
+-                tcp::resolver::query query(tcp_host, to_string(tcp_port));
+-                ctx->m_resolver.async_resolve(query,
++                ctx->m_resolver.async_resolve(tcp_host,
++                                              to_string(tcp_port),
+                                               boost::bind(&asio_context::handle_resolve,
+                                                           ctx,
+                                                           boost::asio::placeholders::error,
+-                                                          boost::asio::placeholders::iterator));
++                                                          boost::asio::placeholders::results));
+             }
+ 
+             // Register for notification on cancellation to abort this request.
+@@ -1006,7 +1010,9 @@
+         request_context::report_error(errorcodeValue, message);
+     }
+ 
+-    void handle_connect(const boost::system::error_code& ec, tcp::resolver::iterator endpoints)
++    void handle_connect(const boost::system::error_code& ec,
++                        tcp::resolver::results_type::iterator endpoints,
++                        tcp::resolver::results_type::iterator endpoints_end)
+     {
+         m_timer.reset();
+         if (!ec)
+@@ -1019,7 +1025,7 @@
+         {
+             report_error("Request canceled by user.", ec, httpclient_errorcode_context::connect);
+         }
+-        else if (endpoints == tcp::resolver::iterator())
++        else if (endpoints == endpoints_end)
+         {
+             report_error("Failed to connect to any resolved endpoint", ec, httpclient_errorcode_context::connect);
+         }
+@@ -1038,31 +1044,32 @@
+             }
+ 
+             auto endpoint = *endpoints;
+-            m_connection->async_connect(
+-                endpoint,
+-                boost::bind(
+-                    &asio_context::handle_connect, shared_from_this(), boost::asio::placeholders::error, ++endpoints));
++            m_connection->async_connect(endpoint,
++                                        boost::bind(&asio_context::handle_connect,
++                                                    shared_from_this(),
++                                                    boost::asio::placeholders::error,
++                                                    ++endpoints,
++                                                    endpoints_end));
+         }
+     }
+ 
+-    void handle_resolve(const boost::system::error_code& ec, tcp::resolver::iterator endpoints)
++    void handle_resolve(const boost::system::error_code& ec, tcp::resolver::results_type results)
+     {
+-        if (ec)
++        if (ec || results.empty())
+         {
+             report_error("Error resolving address", ec, httpclient_errorcode_context::connect);
+         }
+-        else if (endpoints == tcp::resolver::iterator())
+-        {
+-            report_error("Failed to resolve address", ec, httpclient_errorcode_context::connect);
+-        }
+         else
+         {
+             m_timer.reset();
+-            auto endpoint = *endpoints;
+-            m_connection->async_connect(
+-                endpoint,
+-                boost::bind(
+-                    &asio_context::handle_connect, shared_from_this(), boost::asio::placeholders::error, ++endpoints));
++            auto iterator = results.begin();
++            auto endpoint = *iterator;
++            m_connection->async_connect(endpoint,
++                                        boost::bind(&asio_context::handle_connect,
++                                                    shared_from_this(),
++                                                    boost::asio::placeholders::error,
++                                                    ++iterator,
++                                                    results.end()));
+         }
+     }
+ 
+@@ -1134,7 +1141,7 @@
+         }
+ #endif // CPPREST_PLATFORM_ASIO_CERT_VERIFICATION_AVAILABLE
+ 
+-        boost::asio::ssl::rfc2818_verification rfc2818(m_connection->cn_hostname());
++        boost::asio::ssl::host_name_verification rfc2818(m_connection->cn_hostname());
+         return rfc2818(preverified, verifyCtx);
+     }
+ 
+@@ -1870,7 +1877,7 @@
+             assert(!m_ctx.expired());
+             m_state = started;
+ 
+-            m_timer.expires_from_now(m_duration);
++            m_timer.expires_after(m_duration);
+             auto ctx = m_ctx;
+             m_timer.async_wait([ctx AND_CAPTURE_MEMBER_FUNCTION_POINTERS](const boost::system::error_code& ec) {
+                 handle_timeout(ec, ctx);
+@@ -1881,7 +1888,7 @@
+         {
+             assert(m_state == started || m_state == timedout);
+             assert(!m_ctx.expired());
+-            if (m_timer.expires_from_now(m_duration) > 0)
++            if (m_timer.expires_after(m_duration) > 0)
+             {
+                 // The existing handler was canceled so schedule a new one.
+                 assert(m_state == started);
+diff -ruN a/Release/src/http/client/x509_cert_utilities.cpp b/Release/src/http/client/x509_cert_utilities.cpp
+--- a/Release/src/http/client/x509_cert_utilities.cpp	2026-12-03 09:24:17.178451044 +0100
++++ b/Release/src/http/client/x509_cert_utilities.cpp	2026-12-03 09:24:17.211261720 +0100
+@@ -95,7 +95,7 @@
+ #if defined(_WIN32)
+     if (verify_result)
+     {
+-        boost::asio::ssl::rfc2818_verification rfc2818(hostName);
++        boost::asio::ssl::host_name_verification rfc2818(hostName);
+         verify_result = rfc2818(verify_result, verifyCtx);
+     }
+ #endif
+diff -ruN a/Release/src/http/listener/http_server_asio.cpp b/Release/src/http/listener/http_server_asio.cpp
+--- a/Release/src/http/listener/http_server_asio.cpp	2026-12-03 09:24:17.186700039 +0100
++++ b/Release/src/http/listener/http_server_asio.cpp	2026-12-03 09:24:17.211171719 +0100
+@@ -520,17 +520,15 @@
+     auto& service = crossplat::threadpool::shared_instance().service();
+     tcp::resolver resolver(service);
+     // #446: boost resolver does not recognize "+" as a host wildchar
+-    tcp::resolver::query query =
+-        ("+" == m_host) ? tcp::resolver::query(m_port, boost::asio::ip::resolver_query_base::flags())
+-                        : tcp::resolver::query(m_host, m_port, boost::asio::ip::resolver_query_base::flags());
+-
+-    tcp::endpoint endpoint = *resolver.resolve(query);
++    // "+" is not a host name. An empty name resolves to loopback, matching the old query.
++    tcp::endpoint endpoint = ("+" == m_host) ? *resolver.resolve("", m_port).begin()
++                                              : *resolver.resolve(m_host, m_port).begin();
+ 
+     m_acceptor.reset(new tcp::acceptor(service));
+     m_acceptor->open(endpoint.protocol());
+     m_acceptor->set_option(socket_base::reuse_address(true));
+     m_acceptor->bind(endpoint);
+-    m_acceptor->listen(0 != m_backlog ? m_backlog : socket_base::max_connections);
++    m_acceptor->listen(0 != m_backlog ? m_backlog : socket_base::max_listen_connections);
+ 
+     auto socket = new ip::tcp::socket(service);
+     std::unique_ptr<ip::tcp::socket> usocket(socket);
+diff -ruN a/Release/src/websockets/client/ws_client_wspp.cpp b/Release/src/websockets/client/ws_client_wspp.cpp
+--- a/Release/src/websockets/client/ws_client_wspp.cpp	2026-12-03 09:24:17.194882442 +0100
++++ b/Release/src/websockets/client/ws_client_wspp.cpp	2026-12-03 09:24:17.211370782 +0100
+@@ -225,7 +225,7 @@
+                             verifyCtx, utility::conversions::to_utf8string(m_uri.host()));
+                     }
+ #endif
+-                    boost::asio::ssl::rfc2818_verification rfc2818(utility::conversions::to_utf8string(m_uri.host()));
++                    boost::asio::ssl::host_name_verification rfc2818(utility::conversions::to_utf8string(m_uri.host()));
+                     return rfc2818(preverified, verifyCtx);
+                 });
+ 
